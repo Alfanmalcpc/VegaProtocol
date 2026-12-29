@@ -5,10 +5,10 @@
 #include <stdio.h>
 
 // ============================================================================
-//  VEGA — Protokol Data Center & Klaster Multi-ESP v0.3.6
+//  VEGA — Protokol Data Center & Klaster Multi-ESP v0.3.7
 //  Fokus     : Data Center, Klaster Tak Terbatas, Penyimpanan Multi-MicroSD,
-//              Dynamic Master Election (Online-Aware), Swarm Brain, dan
-//              Built-in Distributed SD Relay untuk Worker Offline
+//              Dynamic Master Election (Online-Aware), Swarm Brain,
+//              Built-in Distributed SD Relay, dan USB Flash Drive (USBMSC)
 //  Arsitektur: ESP32-S3 | ESP32 Dual-Core | ESP32-C3
 //
 //  Catatan Arsitektur:
@@ -413,8 +413,9 @@ private:
 
 } // namespace VegaProto
 
-// Sertakan mesin Distributed SD Relay & Auto-Channel Sync bawaan secara otomatis di ESP32 Arduino
+// Sertakan modul bawaan Vega secara otomatis di ESP32 Arduino (cukup #include <VegaProtocol.h> saja!)
 // (Definisikan #define VEGA_PROTOCOL_MINIMAL 1 sebelum #include "VegaProtocol.h" bila hanya butuh frame biner ringan)
 #if defined(ARDUINO) && defined(ESP32) && !defined(VEGA_PROTOCOL_MINIMAL)
   #include "VegaClusterRelay.h"
+  #include "VegaUsbDrive.h"
 #endif
