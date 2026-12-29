@@ -2,11 +2,13 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdio.h>
 
 // ============================================================================
-//  VEGA — Protokol Data Center & Klaster Multi-ESP v3.5
+//  VEGA — Protokol Data Center & Klaster Multi-ESP v0.3.6
 //  Fokus     : Data Center, Klaster Tak Terbatas, Penyimpanan Multi-MicroSD,
-//              Dynamic Master Election, dan Swarm Brain (Komputasi Paralel)
+//              Dynamic Master Election (Online-Aware), Swarm Brain, dan
+//              Built-in Distributed SD Relay untuk Worker Offline
 //  Arsitektur: ESP32-S3 | ESP32 Dual-Core | ESP32-C3
 //
 //  Catatan Arsitektur:
@@ -51,6 +53,34 @@ static inline const char* archName(uint8_t arch) {
     case ARCH_ESP32_C3: return "ESP32-C3";
     default:            return "ESP-UNK";
   }
+}
+
+static inline ChipArch detectLocalArch() {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  return ARCH_ESP32_S3;
+#elif defined(CONFIG_IDF_TARGET_ESP32C3)
+  return ARCH_ESP32_C3;
+#elif defined(ESP32)
+  return ARCH_ESP32;
+#else
+  return ARCH_UNKNOWN;
+#endif
+}
+
+// Guard Strapping Pins Bawaan Vega (Hard Constraint S3 / C3 / ESP32)
+static inline bool isSafeGpioForLocalChip(int8_t pin) {
+  if (pin < 0) return false;
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  static const int8_t SAFE[] = { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38, 39, 40, 41, 42 };
+#elif defined(CONFIG_IDF_TARGET_ESP32C3)
+  static const int8_t SAFE[] = { 0, 1, 3, 4, 5, 6, 7, 10, 20, 21 };
+#else
+  static const int8_t SAFE[] = { 4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33 };
+#endif
+  for (size_t i = 0; i < sizeof(SAFE); i++) {
+    if (SAFE[i] == pin) return true;
+  }
+  return false;
 }
 
 // Peran Dinamis Node Klaster
@@ -99,6 +129,7 @@ enum Cmd : uint8_t {
 
   CMD_HEARTBEAT        = 0x10,
   CMD_MASTER_ANNOUNCE  = 0x11,
+  CMD_CH_SYNC          = 0x12,
 
   CMD_TASK_REQ         = 0x20,
   CMD_TASK_RESP        = 0xA0,
@@ -108,10 +139,25 @@ enum Cmd : uint8_t {
   CMD_SD_TRASH_MOVE    = 0x31,
   CMD_SD_TRASH_RESTORE = 0x32,
   CMD_SD_READFILE      = 0x33,
-  CMD_SD_ACK           = 0xB1
+  CMD_SD_MKDIR         = 0x34,
+  CMD_SD_WRITE_BEGIN   = 0x35,
+  CMD_SD_WRITE_CHUNK   = 0x36,
+  CMD_SD_WRITE_END     = 0x37,
+  CMD_SD_ACK           = 0xB1,
+  CMD_SD_READ_CHUNK    = 0xB2
 };
 
-// Paket ESP-NOW Compact (<= 250 byte) untuk sinkronisasi klaster Vega
+// Status balasan Relay SD
+enum RelayStatus : uint8_t {
+  RELAY_OK         = 0,
+  RELAY_ERR_NO_SD  = 1,
+  RELAY_ERR_OPEN   = 2,
+  RELAY_ERR_IO     = 3,
+  RELAY_ERR_OFFSET = 4,
+  RELAY_ERR_PARAM  = 5
+};
+
+// Paket ESP-NOW Compact (<= 250 byte) untuk sinkronisasi klaster Vega & Relay SD
 struct __attribute__((packed)) EspNowPacket {
   uint8_t  magic[2];     // 0x56, 0x53 ("VS")
   uint8_t  ver;          // PROTO_VER
@@ -127,7 +173,7 @@ struct __attribute__((packed)) EspNowPacket {
   uint32_t freeMB;       // Sisa kapasitas SD tergabung (MB)
   uint8_t  cpuLoadPct;   // Persentase beban komputasi
   uint8_t  payloadLen;   // Panjang payload tambahan (0..180)
-  uint8_t  payload[180]; // Data tugas Swarm / metadata drive
+  uint8_t  payload[180]; // Data tugas Swarm / Relay SD Worker Offline
 };
 
 struct Frame {
@@ -169,6 +215,61 @@ struct PinConfig {
   int8_t uartRx;
 };
 
+// Dynamic Master Election berbasis konektivitas internet + skor hardware:
+// Node yang terhubung internet (MOD_WIFI_ONLINE) selalu diprioritaskan menjadi Master
+// dibanding node offline, sehingga SD seluruh klaster tetap terhubung ke Cloud Vega.
+static inline bool isHigherClusterPriority(uint16_t scoreA, uint16_t flagsA, uint32_t idA,
+                                           uint16_t scoreB, uint16_t flagsB, uint32_t idB) {
+  bool onlineA = (flagsA & MOD_WIFI_ONLINE) != 0;
+  bool onlineB = (flagsB & MOD_WIFI_ONLINE) != 0;
+  if (onlineA != onlineB) return onlineA;
+  if (scoreA != scoreB)   return scoreA > scoreB;
+  return idA > idB;
+}
+
+// Helper path virtual untuk MicroSD milik Worker lain: `/node_<NODEID>/...`
+static inline void formatRemoteNodeMount(uint32_t nodeId, char* outBuf, size_t cap) {
+  if (!outBuf || cap < 16) return;
+  snprintf(outBuf, cap, "/node_%08lX", (unsigned long)nodeId);
+}
+
+static inline bool parseRemoteNodePath(const char* fullPath, uint32_t& outNodeId,
+                                       char* outLocalPath, size_t outLocalCap) {
+  if (!fullPath || !outLocalPath || outLocalCap < 2) return false;
+  const char* p = fullPath;
+  if (*p == '/') p++;
+  if (strncmp(p, "node_", 5) != 0 && strncmp(p, "NODE_", 5) != 0) return false;
+  p += 5;
+
+  uint32_t parsed = 0;
+  int digits = 0;
+  while (*p && *p != '/' && digits < 8) {
+    char c = *p;
+    uint8_t v = 0;
+    if (c >= '0' && c <= '9') v = (uint8_t)(c - '0');
+    else if (c >= 'a' && c <= 'f') v = (uint8_t)(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') v = (uint8_t)(c - 'A' + 10);
+    else return false;
+    parsed = (parsed << 4) | v;
+    digits++;
+    p++;
+  }
+  if (digits == 0) return false;
+  if (*p != '\0' && *p != '/') return false;
+
+  outNodeId = parsed;
+  if (*p == '\0' || (p[0] == '/' && p[1] == '\0')) {
+    outLocalPath[0] = '/';
+    outLocalPath[1] = '\0';
+  } else {
+    size_t remLen = strlen(p);
+    if (remLen >= outLocalCap) remLen = outLocalCap - 1;
+    memcpy(outLocalPath, p, remLen);
+    outLocalPath[remLen] = '\0';
+  }
+  return true;
+}
+
 static inline void putU16(uint8_t* p, uint16_t v) {
   p[0] = (uint8_t)(v & 0xFF);
   p[1] = (uint8_t)((v >> 8) & 0xFF);
@@ -179,12 +280,19 @@ static inline void putU32(uint8_t* p, uint32_t v) {
   p[2] = (uint8_t)((v >> 16) & 0xFF);
   p[3] = (uint8_t)((v >> 24) & 0xFF);
 }
+static inline void putU64(uint8_t* p, uint64_t v) {
+  putU32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+  putU32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
+}
 static inline uint16_t getU16(const uint8_t* p) {
   return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 static inline uint32_t getU32(const uint8_t* p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
          ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t getU64(const uint8_t* p) {
+  return (uint64_t)getU32(p) | ((uint64_t)getU32(p + 4) << 32);
 }
 
 static inline uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) {
@@ -304,3 +412,9 @@ private:
 };
 
 } // namespace VegaProto
+
+// Sertakan mesin Distributed SD Relay & Auto-Channel Sync bawaan secara otomatis di ESP32 Arduino
+// (Definisikan #define VEGA_PROTOCOL_MINIMAL 1 sebelum #include "VegaProtocol.h" bila hanya butuh frame biner ringan)
+#if defined(ARDUINO) && defined(ESP32) && !defined(VEGA_PROTOCOL_MINIMAL)
+  #include "VegaClusterRelay.h"
+#endif
