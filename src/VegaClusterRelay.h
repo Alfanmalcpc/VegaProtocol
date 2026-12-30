@@ -601,4 +601,304 @@ private:
   uint32_t _lastFileIoMs = 0;
 };
 
+// ============================================================================
+//  VegaParallelUploader — Pengiriman Chunk Paralel via High-Speed UART TX/RX
+//  Bagian resmi library VegaProtocol (v0.3.8+)
+//
+//  Cara Kerja:
+//    - Sisi MASTER (pemegang SD): memecah pembacaan file menjadi potongan chunk,
+//      mendorong sebagian chunk ke Worker online lewat kabel TX/RX kecepatan tinggi
+//      (921.600 bps / 2 Mbps, 480B/frame ber-CRC32), sambil Master ikut mengunggah
+//      chunk miliknya sendiri secara paralel.
+//    - Sisi WORKER (online di Wi-Fi): merakit chunk dari UART TX/RX, langsung
+//      mengunggahnya lewat koneksi Wi-Fi sendiri ke Cloud Vega, lalu membalas
+//      CMD_UPLOAD_ACK (UP_STATUS_OK). Jika Worker sibuk/gagal, Master otomatis
+//      mengirim ulang chunk tersebut secara lokal (100% tanpa data hilang).
+// ============================================================================
+typedef void (*UartFrameSendFn)(uint32_t dstNodeId, uint8_t cmd, const uint8_t* payload, uint16_t len);
+typedef bool (*WorkerCloudUploadFn)(const String& fileId, uint16_t chunkIdx, uint16_t totalChunks,
+                                    const uint8_t* data, uint16_t len);
+
+class VegaParallelUploader {
+public:
+  static constexpr uint16_t UART_DATA_SLICE   = 480;   // <= MAX_PAYLOAD(512) - 4B header
+  static constexpr uint16_t MAX_CHUNK_BYTES   = 12288; // Maks 12 KB per chunk paralel
+  static constexpr uint32_t QUEUE_ACK_TIMEOUT = 450;   // ms tunggu konfirmasi QUEUED via UART
+  static constexpr uint32_t MAX_INFLIGHT      = 8;     // Hingga 8 Worker online serentak
+
+  struct InFlightJob {
+    bool     active    = false;
+    bool     doneOk    = false;
+    bool     failed    = false;
+    uint16_t taskId    = 0;
+    uint16_t chunkIdx  = 0;
+    uint32_t workerId  = 0;
+    uint32_t sentAtMs  = 0;
+  };
+
+  void begin(uint32_t myNodeId, UartFrameSendFn uartSendFn,
+             WorkerCloudUploadFn cloudUploadFn, RelayYieldFn yieldFn = nullptr) {
+    _myNodeId      = myNodeId;
+    _uartSendFn    = uartSendFn;
+    _cloudUploadFn = cloudUploadFn;
+    _yieldFn       = yieldFn;
+    clearInFlight();
+  }
+
+  void clearInFlight() {
+    for (uint32_t i = 0; i < MAX_INFLIGHT; i++) _inFlight[i] = InFlightJob{};
+  }
+
+  bool isWorkerBusy() const { return _rxReadyToUpload || _rxReceiving; }
+
+  // Panggil dari parser UART Backplane saat Frame valid diterima.
+  // Mengembalikan true bila frame adalah perintah Parallel Upload (0x40..0x42 / 0xC0).
+  bool onUartFrame(const Frame& f) {
+    if (f.src == _myNodeId) return false;
+    if (f.dst != NODE_BROADCAST && f.dst != _myNodeId) return false;
+
+    if (f.cmd == CMD_UPLOAD_ACK && f.len >= 3) {
+      uint16_t tid = getU16(&f.payload[0]);
+      uint8_t  st  = f.payload[2];
+      _lastAckTaskId = tid;
+      _lastAckSrcId  = f.src;
+      _lastAckStatus = st;
+      _hasNewAck     = true;
+      for (uint32_t i = 0; i < MAX_INFLIGHT; i++) {
+        if (_inFlight[i].active && _inFlight[i].taskId == tid && _inFlight[i].workerId == f.src) {
+          if (st == UP_STATUS_OK) {
+            _inFlight[i].doneOk = true;
+            _inFlight[i].active = false;
+          } else if (st != UP_STATUS_QUEUED) {
+            _inFlight[i].failed = true;
+            _inFlight[i].active = false;
+          }
+          break;
+        }
+      }
+      return true;
+    }
+
+    if (f.cmd == CMD_UPLOAD_BEGIN && f.len >= 9) {
+      uint16_t tid   = getU16(&f.payload[0]);
+      uint16_t cIdx  = getU16(&f.payload[2]);
+      uint16_t cTot  = getU16(&f.payload[4]);
+      uint16_t cLen  = getU16(&f.payload[6]);
+      uint8_t  fidL  = f.payload[8];
+
+      if (_rxReadyToUpload || WiFi.status() != WL_CONNECTED || !_cloudUploadFn) {
+        sendAck(f.src, tid, UP_STATUS_ERR_BUSY);
+        return true;
+      }
+      if (cLen > MAX_CHUNK_BYTES || (uint16_t)(9 + fidL) > f.len || fidL == 0 || fidL > 80) {
+        sendAck(f.src, tid, UP_STATUS_ERR_DATA);
+        return true;
+      }
+      if (ESP.getFreeHeap() < (uint32_t)(cLen + 42000)) {
+        sendAck(f.src, tid, UP_STATUS_ERR_OOM);
+        return true;
+      }
+
+      releaseRxBuf();
+      _rxBuf = (uint8_t*)malloc(cLen > 0 ? cLen : 1);
+      if (!_rxBuf) {
+        sendAck(f.src, tid, UP_STATUS_ERR_OOM);
+        return true;
+      }
+
+      char fidTmp[84];
+      memcpy(fidTmp, &f.payload[9], fidL);
+      fidTmp[fidL] = '\0';
+
+      _rxMasterId    = f.src;
+      _rxTaskId      = tid;
+      _rxChunkIdx    = cIdx;
+      _rxTotalChunks = cTot;
+      _rxExpectedLen = cLen;
+      _rxGotBytes    = 0;
+      _rxFileId      = String(fidTmp);
+      _rxReceiving   = true;
+      _rxLastByteMs  = millis();
+      return true;
+    }
+
+    if (f.cmd == CMD_UPLOAD_DATA && f.len >= 4) {
+      if (!_rxReceiving || !_rxBuf) return true;
+      uint16_t tid = getU16(&f.payload[0]);
+      uint16_t off = getU16(&f.payload[2]);
+      uint16_t dLen = (uint16_t)(f.len - 4);
+      if (tid != _rxTaskId) return true;
+      if ((uint32_t)off + dLen <= _rxExpectedLen) {
+        if (dLen > 0) memcpy(_rxBuf + off, &f.payload[4], dLen);
+        if ((uint16_t)(off + dLen) > _rxGotBytes) _rxGotBytes = (uint16_t)(off + dLen);
+        _rxLastByteMs = millis();
+      }
+      return true;
+    }
+
+    if (f.cmd == CMD_UPLOAD_COMMIT && f.len >= 2) {
+      uint16_t tid = getU16(&f.payload[0]);
+      if (!_rxReceiving || tid != _rxTaskId || _rxGotBytes < _rxExpectedLen) {
+        releaseRxBuf();
+        sendAck(f.src, tid, UP_STATUS_ERR_DATA);
+        return true;
+      }
+      _rxReceiving     = false;
+      _rxReadyToUpload = true;
+      // Konfirmasi QUEUED seketika (1 ms) agar Master langsung bisa lanjut kirim chunk berikutnya!
+      sendAck(f.src, tid, UP_STATUS_QUEUED);
+      return true;
+    }
+
+    return false;
+  }
+
+  // Panggil rutin di loop(): Worker mengeksekusi upload HTTPS dari chunk yang baru diterima via UART
+  void tick(uint32_t nowMs) {
+    if (_rxReceiving && (uint32_t)(nowMs - _rxLastByteMs) > 3000) {
+      releaseRxBuf();
+    }
+    if (_rxReadyToUpload && _cloudUploadFn && _rxBuf) {
+      bool ok = _cloudUploadFn(_rxFileId, _rxChunkIdx, _rxTotalChunks, _rxBuf, _rxExpectedLen);
+      sendAck(_rxMasterId, _rxTaskId, ok ? UP_STATUS_OK : UP_STATUS_ERR_HTTP);
+      releaseRxBuf();
+    }
+  }
+
+  // Sisi MASTER: Dorong 1 chunk ke Worker online lewat High-Speed UART Backplane.
+  // Mengembalikan true bila Worker mengonfirmasi UP_STATUS_QUEUED (Master lanjut paralel).
+  bool dispatchChunkToWorker(uint32_t workerNodeId, const String& fileId,
+                             uint16_t chunkIdx, uint16_t totalChunks,
+                             const uint8_t* data, uint16_t len) {
+    if (!_uartSendFn || workerNodeId == 0 || workerNodeId == _myNodeId) return false;
+    if (len > MAX_CHUNK_BYTES || fileId.isEmpty() || fileId.length() > 80) return false;
+
+    // Cari slot in-flight kosong (dan jangan tumpuk >1 job bersamaan ke Worker yang sama)
+    int freeSlot = -1;
+    for (uint32_t i = 0; i < MAX_INFLIGHT; i++) {
+      if (_inFlight[i].active && _inFlight[i].workerId == workerNodeId) return false;
+      if (!_inFlight[i].active && freeSlot < 0) freeSlot = (int)i;
+    }
+    if (freeSlot < 0) return false;
+
+    uint16_t tid = ++_taskSeq;
+    if (tid == 0) tid = ++_taskSeq;
+
+    // 1. CMD_UPLOAD_BEGIN
+    uint8_t hdr[96];
+    putU16(&hdr[0], tid);
+    putU16(&hdr[2], chunkIdx);
+    putU16(&hdr[4], totalChunks);
+    putU16(&hdr[6], len);
+    hdr[8] = (uint8_t)fileId.length();
+    memcpy(&hdr[9], fileId.c_str(), fileId.length());
+    _hasNewAck = false;
+    _uartSendFn(workerNodeId, CMD_UPLOAD_BEGIN, hdr, (uint16_t)(9 + fileId.length()));
+
+    // 2. CMD_UPLOAD_DATA (potongan 480 B ber-CRC32 lewat UART High-Speed)
+    uint8_t pkt[4 + UART_DATA_SLICE];
+    uint16_t off = 0;
+    while (off < len) {
+      uint16_t take = (len - off) > UART_DATA_SLICE ? UART_DATA_SLICE : (uint16_t)(len - off);
+      putU16(&pkt[0], tid);
+      putU16(&pkt[2], off);
+      memcpy(&pkt[4], data + off, take);
+      _uartSendFn(workerNodeId, CMD_UPLOAD_DATA, pkt, (uint16_t)(4 + take));
+      off += take;
+      if (_yieldFn) _yieldFn();
+    }
+
+    // 3. CMD_UPLOAD_COMMIT + tunggu konfirmasi QUEUED (<= 450 ms)
+    uint8_t com[2];
+    putU16(&com[0], tid);
+    _uartSendFn(workerNodeId, CMD_UPLOAD_COMMIT, com, 2);
+
+    uint32_t t0 = millis();
+    while ((uint32_t)(millis() - t0) < QUEUE_ACK_TIMEOUT) {
+      if (_yieldFn) _yieldFn();
+      if (_hasNewAck && _lastAckTaskId == tid && _lastAckSrcId == workerNodeId) {
+        _hasNewAck = false;
+        if (_lastAckStatus == UP_STATUS_QUEUED || _lastAckStatus == UP_STATUS_OK) {
+          if (_lastAckStatus == UP_STATUS_QUEUED) {
+            _inFlight[freeSlot].active   = true;
+            _inFlight[freeSlot].doneOk   = false;
+            _inFlight[freeSlot].failed   = false;
+            _inFlight[freeSlot].taskId   = tid;
+            _inFlight[freeSlot].chunkIdx = chunkIdx;
+            _inFlight[freeSlot].workerId = workerNodeId;
+            _inFlight[freeSlot].sentAtMs = millis();
+          }
+          return true;
+        }
+        return false; // BUSY / OOM / ERR_DATA -> Master akan unggah sendiri
+      }
+      delay(1);
+    }
+    return false;
+  }
+
+  // Sisi MASTER: Tunggu seluruh Worker menyelesaikan upload chunk-nya (kumpulkan chunk yang gagal agar Master kirim ulang)
+  void waitAllInFlight(uint32_t timeoutMs, std::vector<uint16_t>& outFailedChunks) {
+    outFailedChunks.clear();
+    uint32_t t0 = millis();
+    while ((uint32_t)(millis() - t0) < timeoutMs) {
+      bool anyActive = false;
+      for (uint32_t i = 0; i < MAX_INFLIGHT; i++) {
+        if (_inFlight[i].active) { anyActive = true; break; }
+      }
+      if (!anyActive) break;
+      if (_yieldFn) _yieldFn();
+      delay(5);
+    }
+    for (uint32_t i = 0; i < MAX_INFLIGHT; i++) {
+      if (_inFlight[i].active || _inFlight[i].failed) {
+        outFailedChunks.push_back(_inFlight[i].chunkIdx);
+      }
+      _inFlight[i] = InFlightJob{};
+    }
+  }
+
+private:
+  void sendAck(uint32_t dst, uint16_t taskId, uint8_t status) {
+    if (!_uartSendFn) return;
+    uint8_t out[3];
+    putU16(&out[0], taskId);
+    out[2] = status;
+    _uartSendFn(dst, CMD_UPLOAD_ACK, out, sizeof(out));
+  }
+
+  void releaseRxBuf() {
+    if (_rxBuf) { free(_rxBuf); _rxBuf = nullptr; }
+    _rxReceiving     = false;
+    _rxReadyToUpload = false;
+    _rxExpectedLen   = 0;
+    _rxGotBytes      = 0;
+  }
+
+  uint32_t            _myNodeId      = 0;
+  UartFrameSendFn     _uartSendFn    = nullptr;
+  WorkerCloudUploadFn _cloudUploadFn = nullptr;
+  RelayYieldFn        _yieldFn       = nullptr;
+
+  uint16_t    _taskSeq = 1;
+  InFlightJob _inFlight[MAX_INFLIGHT];
+
+  volatile bool _hasNewAck    = false;
+  uint16_t      _lastAckTaskId = 0;
+  uint32_t      _lastAckSrcId  = 0;
+  uint8_t       _lastAckStatus = 0;
+
+  uint8_t* _rxBuf           = nullptr;
+  bool     _rxReceiving     = false;
+  bool     _rxReadyToUpload = false;
+  uint32_t _rxMasterId      = 0;
+  uint16_t _rxTaskId        = 0;
+  uint16_t _rxChunkIdx      = 0;
+  uint16_t _rxTotalChunks   = 0;
+  uint16_t _rxExpectedLen   = 0;
+  uint16_t _rxGotBytes      = 0;
+  uint32_t _rxLastByteMs    = 0;
+  String   _rxFileId;
+};
+
 } // namespace VegaProto

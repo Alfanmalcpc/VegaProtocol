@@ -5,10 +5,11 @@
 #include <stdio.h>
 
 // ============================================================================
-//  VEGA — Protokol Data Center & Klaster Multi-ESP v0.3.7
+//  VEGA — Protokol Data Center & Klaster Multi-ESP v0.3.8
 //  Fokus     : Data Center, Klaster Tak Terbatas, Penyimpanan Multi-MicroSD,
 //              Dynamic Master Election (Online-Aware), Swarm Brain,
-//              Built-in Distributed SD Relay, dan USB Flash Drive (USBMSC)
+//              Built-in Distributed SD Relay, USB Flash Drive (USBMSC), dan
+//              High-Speed UART Backplane Parallel Cloud Upload Dispatch
 //  Arsitektur: ESP32-S3 | ESP32 Dual-Core | ESP32-C3
 //
 //  Catatan Arsitektur:
@@ -27,8 +28,10 @@ static constexpr uint8_t  SOF1          = 0x55;
 static constexpr uint8_t  PROTO_VER     = 0x03;
 static constexpr uint16_t MAX_PAYLOAD   = 512;
 static constexpr uint16_t HEADER_SIZE   = 14; // VER(1)+CMD(1)+DST(4)+SRC(4)+SEQ(2)+LEN(2)
-static constexpr uint32_t FRAME_TIMEOUT = 300;
-static constexpr uint32_t CHAIN_BAUD    = 115200;
+static constexpr uint32_t FRAME_TIMEOUT    = 300;
+static constexpr uint32_t CHAIN_BAUD       = 115200;  // Baudrate kompatibel standar
+static constexpr uint32_t CHAIN_BAUD_FAST  = 921600;  // Baudrate cepat PCB Matrix (resistor seri 330-470 Ohm)
+static constexpr uint32_t CHAIN_BAUD_TURBO = 2000000; // Baudrate turbo PCB pendek (<15cm, resistor 100-220 Ohm)
 
 static constexpr uint32_t NODE_BROADCAST = 0xFFFFFFFFUL;
 static constexpr uint32_t TRASH_TTL_SEC  = 7UL * 24UL * 3600UL; // Retensi .trash 7 hari
@@ -144,7 +147,23 @@ enum Cmd : uint8_t {
   CMD_SD_WRITE_CHUNK   = 0x36,
   CMD_SD_WRITE_END     = 0x37,
   CMD_SD_ACK           = 0xB1,
-  CMD_SD_READ_CHUNK    = 0xB2
+  CMD_SD_READ_CHUNK    = 0xB2,
+
+  // High-Speed UART Backplane Parallel Cloud Upload Dispatch (v0.3.8)
+  CMD_UPLOAD_BEGIN     = 0x40,
+  CMD_UPLOAD_DATA      = 0x41,
+  CMD_UPLOAD_COMMIT    = 0x42,
+  CMD_UPLOAD_ACK       = 0xC0
+};
+
+// Status balasan Parallel Cloud Upload Dispatch
+enum ParallelUploadStatus : uint8_t {
+  UP_STATUS_QUEUED    = 0, // Chunk diterima Worker via UART & mulai diunggah ke Cloud
+  UP_STATUS_OK        = 1, // Worker berhasil mengunggah chunk ke Cloud Vega (HTTP 200)
+  UP_STATUS_ERR_BUSY  = 2, // Worker sedang sibuk mengunggah chunk lain
+  UP_STATUS_ERR_OOM   = 3, // RAM Worker tidak cukup
+  UP_STATUS_ERR_HTTP  = 4, // Upload HTTP ke Cloud gagal (Master akan kirim ulang lokal)
+  UP_STATUS_ERR_DATA  = 5  // Panjang data tidak cocok
 };
 
 // Status balasan Relay SD
