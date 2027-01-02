@@ -5,17 +5,15 @@
 #include <stdio.h>
 
 // ============================================================================
-//  VEGA — Protokol Data Center & Klaster Multi-ESP v0.3.8
-//  Fokus     : Data Center, Klaster Tak Terbatas, Penyimpanan Multi-MicroSD,
-//              Dynamic Master Election (Online-Aware), Swarm Brain,
-//              Built-in Distributed SD Relay, USB Flash Drive (USBMSC), dan
-//              High-Speed UART Backplane Parallel Cloud Upload Dispatch
-//  Arsitektur: ESP32-S3 | ESP32 Dual-Core | ESP32-C3
-//
-//  Catatan Arsitektur:
-//    Library ini KHUSUS untuk sistem Data Center Vega.
-//    Untuk sistem IoT, kanvas widget, OLED/LCD/LED/sensor, dan ID proyek
-//    lepas-pasang Spanda, gunakan library terpisah: SpandaProtocol.h
+//  VEGA — Protokol Data Center & Klaster Multi-MCU Universal v0.3.9
+//  Fokus     : Data Center, Klaster Multi-Arsitektur Tak Terbatas,
+//              Penyimpanan Multi-MicroSD, Dynamic Master Election (Online-Aware),
+//              Swarm Brain, Built-in Distributed SD Relay, USB Flash Drive,
+//              High-Speed UART Backplane Parallel Cloud Upload Dispatch, dan
+//              Universal UART Worker untuk SEMUA jenis mikrokontroler (*)
+//  Arsitektur: ESP32 (S3/C3/S2/C6/Dual), ESP8266, RP2040/RP2350, STM32,
+//              Arduino AVR (Uno/Nano/Mega), MegaAVR, UNO R4 Renesas, SAMD,
+//              nRF52, Teensy, dan semua papan Arduino-compatible.
 //
 //  Format Frame Biner UART Backplane:
 //    [0xAA][0x55][VER 1B][CMD 1B][DST 4B LE][SRC 4B LE][SEQ 2B LE][LEN 2B LE][PAYLOAD][CRC32 4B LE]
@@ -26,12 +24,18 @@ namespace VegaProto {
 static constexpr uint8_t  SOF0          = 0xAA;
 static constexpr uint8_t  SOF1          = 0x55;
 static constexpr uint8_t  PROTO_VER     = 0x03;
+#if defined(VEGA_MAX_PAYLOAD)
+static constexpr uint16_t MAX_PAYLOAD   = VEGA_MAX_PAYLOAD;
+#elif defined(__AVR__) || defined(ARDUINO_ARCH_AVR)
+static constexpr uint16_t MAX_PAYLOAD   = 128; // Hemat SRAM untuk Arduino Uno/Nano (2 KB RAM)
+#else
 static constexpr uint16_t MAX_PAYLOAD   = 512;
+#endif
 static constexpr uint16_t HEADER_SIZE   = 14; // VER(1)+CMD(1)+DST(4)+SRC(4)+SEQ(2)+LEN(2)
 static constexpr uint32_t FRAME_TIMEOUT    = 300;
-static constexpr uint32_t CHAIN_BAUD       = 115200;  // Baudrate kompatibel standar
-static constexpr uint32_t CHAIN_BAUD_FAST  = 921600;  // Baudrate cepat PCB Matrix (resistor seri 330-470 Ohm)
-static constexpr uint32_t CHAIN_BAUD_TURBO = 2000000; // Baudrate turbo PCB pendek (<15cm, resistor 100-220 Ohm)
+static constexpr uint32_t CHAIN_BAUD       = 115200;  // Baudrate universal (semua MCU)
+static constexpr uint32_t CHAIN_BAUD_FAST  = 921600;  // Baudrate cepat PCB Matrix (32-bit MCU)
+static constexpr uint32_t CHAIN_BAUD_TURBO = 2000000; // Baudrate turbo PCB pendek (<15cm)
 
 static constexpr uint32_t NODE_BROADCAST = 0xFFFFFFFFUL;
 static constexpr uint32_t TRASH_TTL_SEC  = 7UL * 24UL * 3600UL; // Retensi .trash 7 hari
@@ -41,12 +45,24 @@ static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 1000;
 static constexpr uint32_t FAILOVER_TIMEOUT_MS   = 3800;
 static constexpr uint32_t NODE_STALE_MS         = 9000;
 
-// Varian Arsitektur Chip
+// Varian Arsitektur Mikrokontroler Universal
 enum ChipArch : uint8_t {
   ARCH_UNKNOWN  = 0,
   ARCH_ESP32_C3 = 1,
   ARCH_ESP32    = 2,
-  ARCH_ESP32_S3 = 3
+  ARCH_ESP32_S3 = 3,
+  ARCH_ESP32_S2 = 4,
+  ARCH_ESP32_C6 = 5,
+  ARCH_ESP8266  = 6,
+  ARCH_RP2040   = 7,
+  ARCH_STM32    = 8,
+  ARCH_AVR      = 9,
+  ARCH_MEGAAVR  = 10,
+  ARCH_RENESAS  = 11,
+  ARCH_SAMD     = 12,
+  ARCH_NRF52    = 13,
+  ARCH_TEENSY   = 14,
+  ARCH_GENERIC  = 15
 };
 
 static inline const char* archName(uint8_t arch) {
@@ -54,7 +70,19 @@ static inline const char* archName(uint8_t arch) {
     case ARCH_ESP32_S3: return "ESP32-S3";
     case ARCH_ESP32:    return "ESP32";
     case ARCH_ESP32_C3: return "ESP32-C3";
-    default:            return "ESP-UNK";
+    case ARCH_ESP32_S2: return "ESP32-S2";
+    case ARCH_ESP32_C6: return "ESP32-C6";
+    case ARCH_ESP8266:  return "ESP8266";
+    case ARCH_RP2040:   return "RP2040";
+    case ARCH_STM32:    return "STM32";
+    case ARCH_AVR:      return "AVR";
+    case ARCH_MEGAAVR:  return "megaAVR";
+    case ARCH_RENESAS:  return "UNO-R4";
+    case ARCH_SAMD:     return "SAMD";
+    case ARCH_NRF52:    return "nRF52";
+    case ARCH_TEENSY:   return "Teensy";
+    case ARCH_GENERIC:  return "MCU";
+    default:            return "MCU-UNK";
   }
 }
 
@@ -63,27 +91,90 @@ static inline ChipArch detectLocalArch() {
   return ARCH_ESP32_S3;
 #elif defined(CONFIG_IDF_TARGET_ESP32C3)
   return ARCH_ESP32_C3;
-#elif defined(ESP32)
+#elif defined(CONFIG_IDF_TARGET_ESP32S2)
+  return ARCH_ESP32_S2;
+#elif defined(CONFIG_IDF_TARGET_ESP32C6)
+  return ARCH_ESP32_C6;
+#elif defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
   return ARCH_ESP32;
+#elif defined(ESP8266) || defined(ARDUINO_ARCH_ESP8266)
+  return ARCH_ESP8266;
+#elif defined(ARDUINO_ARCH_RP2040) || defined(PICO_RP2040) || defined(PICO_RP2350)
+  return ARCH_RP2040;
+#elif defined(ARDUINO_ARCH_STM32) || defined(STM32F1) || defined(STM32F4)
+  return ARCH_STM32;
+#elif defined(ARDUINO_ARCH_RENESAS) || defined(ARDUINO_ARCH_RENESAS_UNO)
+  return ARCH_RENESAS;
+#elif defined(ARDUINO_ARCH_MEGAAVR)
+  return ARCH_MEGAAVR;
+#elif defined(__AVR__) || defined(ARDUINO_ARCH_AVR)
+  return ARCH_AVR;
+#elif defined(ARDUINO_ARCH_SAMD)
+  return ARCH_SAMD;
+#elif defined(ARDUINO_ARCH_NRF52) || defined(ARDUINO_ARCH_MBED)
+  return ARCH_NRF52;
+#elif defined(TEENSYDUINO)
+  return ARCH_TEENSY;
 #else
-  return ARCH_UNKNOWN;
+  return ARCH_GENERIC;
 #endif
 }
 
-// Guard Strapping Pins Bawaan Vega (Hard Constraint S3 / C3 / ESP32)
+// Estimasi skor spesifikasi hardware otomatis untuk Dynamic Master Election lintas MCU
+static inline uint16_t detectLocalHwScore() {
+  switch (detectLocalArch()) {
+    case ARCH_ESP32_S3: return 950;
+    case ARCH_TEENSY:   return 920;
+    case ARCH_ESP32:    return 820;
+    case ARCH_ESP32_S2: return 740;
+    case ARCH_ESP32_C6: return 720;
+    case ARCH_RP2040:   return 680;
+    case ARCH_ESP32_C3: return 620;
+    case ARCH_STM32:    return 560;
+    case ARCH_RENESAS:  return 540;
+    case ARCH_NRF52:    return 520;
+    case ARCH_ESP8266:  return 450;
+    case ARCH_SAMD:     return 420;
+    case ARCH_MEGAAVR:  return 220;
+    case ARCH_AVR:      return 180;
+    default:            return 250;
+  }
+}
+
+// Guard Strapping Pins & Pin Sistem Lintas Semua Mikrokontroler
 static inline bool isSafeGpioForLocalChip(int8_t pin) {
   if (pin < 0) return false;
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
   static const int8_t SAFE[] = { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38, 39, 40, 41, 42 };
+  for (size_t i = 0; i < sizeof(SAFE); i++) if (SAFE[i] == pin) return true;
+  return false;
 #elif defined(CONFIG_IDF_TARGET_ESP32C3)
   static const int8_t SAFE[] = { 0, 1, 3, 4, 5, 6, 7, 10, 20, 21 };
-#else
-  static const int8_t SAFE[] = { 4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33 };
-#endif
-  for (size_t i = 0; i < sizeof(SAFE); i++) {
-    if (SAFE[i] == pin) return true;
-  }
+  for (size_t i = 0; i < sizeof(SAFE); i++) if (SAFE[i] == pin) return true;
   return false;
+#elif defined(CONFIG_IDF_TARGET_ESP32S2)
+  static const int8_t SAFE[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42 };
+  for (size_t i = 0; i < sizeof(SAFE); i++) if (SAFE[i] == pin) return true;
+  return false;
+#elif defined(CONFIG_IDF_TARGET_ESP32C6)
+  static const int8_t SAFE[] = { 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 14, 15, 18, 19, 20, 21, 22, 23 };
+  for (size_t i = 0; i < sizeof(SAFE); i++) if (SAFE[i] == pin) return true;
+  return false;
+#elif defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+  static const int8_t SAFE[] = { 4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33 };
+  for (size_t i = 0; i < sizeof(SAFE); i++) if (SAFE[i] == pin) return true;
+  return false;
+#elif defined(ESP8266) || defined(ARDUINO_ARCH_ESP8266)
+  static const int8_t SAFE[] = { 4, 5, 12, 13, 14, 16 };
+  for (size_t i = 0; i < sizeof(SAFE); i++) if (SAFE[i] == pin) return true;
+  return false;
+#elif defined(__AVR__) || defined(ARDUINO_ARCH_AVR) || defined(ARDUINO_ARCH_MEGAAVR)
+  return pin >= 2 && pin <= 69;
+#elif defined(ARDUINO_ARCH_RP2040)
+  return pin >= 0 && pin <= 29;
+#else
+  return pin >= 0 && pin <= 126;
+#endif
 }
 
 // Peran Dinamis Node Klaster
@@ -95,15 +186,15 @@ enum NodeRole : uint8_t {
 // Mode Penyimpanan Port Samping (Jalur A) & USB-OTG
 enum StorageMode : uint8_t {
   SD_MODE_NONE     = 0,
-  SD_MODE_DIRECT   = 1, // Direct SPI MicroSD (1-5 slot CS GPIO tanpa CD74HC4067)
-  SD_MODE_CD7_MUX  = 2, // Ekspansi CD74HC4067 (hingga 16 slot C0..C15)
-  SD_MODE_USB_OTG  = 3  // Card Reader USB-C Kiri (USB Host MSC ESP32-S3)
+  SD_MODE_DIRECT   = 1,
+  SD_MODE_CD7_MUX  = 2,
+  SD_MODE_USB_OTG  = 3
 };
 
 // Bitmask Kapabilitas Node Data Center (kompatibel bit-level dengan backend Vega)
 enum ModuleFlags : uint16_t {
   MOD_NONE         = 0x0000,
-  MOD_OLED_SSD1306 = 0x0001, // Status bridge bila modul display IoT terpasang
+  MOD_OLED_SSD1306 = 0x0001,
   MOD_LCD_I2C      = 0x0002,
   MOD_MCP23017     = 0x0004,
   MOD_PCF8574      = 0x0008,
@@ -118,11 +209,11 @@ enum ModuleFlags : uint16_t {
 
 // Jenis Tugas Swarm Brain (Komputasi Paralel Terdistribusi)
 enum SwarmTaskType : uint8_t {
-  TASK_HASH_BENCH    = 0x01, // Komputasi hash paralel
-  TASK_INDEX_ALL_SD  = 0x02, // Indeks & verifikasi seluruh direktori SD
-  TASK_TEXT_SEARCH   = 0x03, // Pencarian teks / persiapan konteks AI paralel
-  TASK_CRYPTO_STREAM = 0x04, // Enkripsi/verifikasi blok data paralel
-  TASK_PURGE_TRASH   = 0x05  // Pembersihan otomatis .trash > 7 hari di seluruh node
+  TASK_HASH_BENCH    = 0x01,
+  TASK_INDEX_ALL_SD  = 0x02,
+  TASK_TEXT_SEARCH   = 0x03,
+  TASK_CRYPTO_STREAM = 0x04,
+  TASK_PURGE_TRASH   = 0x05
 };
 
 // Perintah Protokol Data Center Vega (UART Backplane & ESP-NOW Mesh)
@@ -149,24 +240,21 @@ enum Cmd : uint8_t {
   CMD_SD_ACK           = 0xB1,
   CMD_SD_READ_CHUNK    = 0xB2,
 
-  // High-Speed UART Backplane Parallel Cloud Upload Dispatch (v0.3.8)
   CMD_UPLOAD_BEGIN     = 0x40,
   CMD_UPLOAD_DATA      = 0x41,
   CMD_UPLOAD_COMMIT    = 0x42,
   CMD_UPLOAD_ACK       = 0xC0
 };
 
-// Status balasan Parallel Cloud Upload Dispatch
 enum ParallelUploadStatus : uint8_t {
-  UP_STATUS_QUEUED    = 0, // Chunk diterima Worker via UART & mulai diunggah ke Cloud
-  UP_STATUS_OK        = 1, // Worker berhasil mengunggah chunk ke Cloud Vega (HTTP 200)
-  UP_STATUS_ERR_BUSY  = 2, // Worker sedang sibuk mengunggah chunk lain
-  UP_STATUS_ERR_OOM   = 3, // RAM Worker tidak cukup
-  UP_STATUS_ERR_HTTP  = 4, // Upload HTTP ke Cloud gagal (Master akan kirim ulang lokal)
-  UP_STATUS_ERR_DATA  = 5  // Panjang data tidak cocok
+  UP_STATUS_QUEUED    = 0,
+  UP_STATUS_OK        = 1,
+  UP_STATUS_ERR_BUSY  = 2,
+  UP_STATUS_ERR_OOM   = 3,
+  UP_STATUS_ERR_HTTP  = 4,
+  UP_STATUS_ERR_DATA  = 5
 };
 
-// Status balasan Relay SD
 enum RelayStatus : uint8_t {
   RELAY_OK         = 0,
   RELAY_ERR_NO_SD  = 1,
@@ -176,23 +264,23 @@ enum RelayStatus : uint8_t {
   RELAY_ERR_PARAM  = 5
 };
 
-// Paket ESP-NOW Compact (<= 250 byte) untuk sinkronisasi klaster Vega & Relay SD
+// Paket Mesh Compact (<= 250 byte) untuk sinkronisasi klaster Vega & Relay SD
 struct __attribute__((packed)) EspNowPacket {
   uint8_t  magic[2];     // 0x56, 0x53 ("VS")
-  uint8_t  ver;          // PROTO_VER
-  uint8_t  cmd;          // Cmd
-  uint32_t srcId;        // 32-bit node ID dari MAC
-  uint32_t dstId;        // NODE_BROADCAST atau target
-  uint16_t hwScore;      // Skor spesifikasi hardware untuk Dynamic Master Election
-  uint8_t  arch;         // ChipArch
-  uint8_t  role;         // NodeRole
-  uint16_t moduleFlags;  // ModuleFlags
-  uint16_t sdSlotMask;   // Bitmask 16-bit slot MicroSD aktif
-  uint32_t totalMB;      // Total kapasitas SD tergabung (MB)
-  uint32_t freeMB;       // Sisa kapasitas SD tergabung (MB)
-  uint8_t  cpuLoadPct;   // Persentase beban komputasi
-  uint8_t  payloadLen;   // Panjang payload tambahan (0..180)
-  uint8_t  payload[180]; // Data tugas Swarm / Relay SD Worker Offline
+  uint8_t  ver;
+  uint8_t  cmd;
+  uint32_t srcId;
+  uint32_t dstId;
+  uint16_t hwScore;
+  uint8_t  arch;
+  uint8_t  role;
+  uint16_t moduleFlags;
+  uint16_t sdSlotMask;
+  uint32_t totalMB;
+  uint32_t freeMB;
+  uint8_t  cpuLoadPct;
+  uint8_t  payloadLen;
+  uint8_t  payload[180];
 };
 
 struct Frame {
@@ -234,9 +322,6 @@ struct PinConfig {
   int8_t uartRx;
 };
 
-// Dynamic Master Election berbasis konektivitas internet + skor hardware:
-// Node yang terhubung internet (MOD_WIFI_ONLINE) selalu diprioritaskan menjadi Master
-// dibanding node offline, sehingga SD seluruh klaster tetap terhubung ke Cloud Vega.
 static inline bool isHigherClusterPriority(uint16_t scoreA, uint16_t flagsA, uint32_t idA,
                                            uint16_t scoreB, uint16_t flagsB, uint32_t idB) {
   bool onlineA = (flagsA & MOD_WIFI_ONLINE) != 0;
@@ -246,7 +331,6 @@ static inline bool isHigherClusterPriority(uint16_t scoreA, uint16_t flagsA, uin
   return idA > idB;
 }
 
-// Helper path virtual untuk MicroSD milik Worker lain: `/node_<NODEID>/...`
 static inline void formatRemoteNodeMount(uint32_t nodeId, char* outBuf, size_t cap) {
   if (!outBuf || cap < 16) return;
   snprintf(outBuf, cap, "/node_%08lX", (unsigned long)nodeId);
@@ -432,9 +516,14 @@ private:
 
 } // namespace VegaProto
 
-// Sertakan modul bawaan Vega secara otomatis di ESP32 Arduino (cukup #include <VegaProtocol.h> saja!)
-// (Definisikan #define VEGA_PROTOCOL_MINIMAL 1 sebelum #include "VegaProtocol.h" bila hanya butuh frame biner ringan)
+// Sertakan Worker UART Universal pada semua papan Arduino (Uno/Mega/UNO R4/ESP8266/RP2040/STM32/ESP32)
+#if defined(ARDUINO) && !defined(VEGA_PROTOCOL_MINIMAL)
+  #include "VegaUniversalWorker.h"
+#endif
+
+// Sertakan modul khusus ESP32 (ESP-NOW Distributed SD Relay + USBMSC Flash Drive + Cloud Engine Website Vega)
 #if defined(ARDUINO) && defined(ESP32) && !defined(VEGA_PROTOCOL_MINIMAL)
   #include "VegaClusterRelay.h"
   #include "VegaUsbDrive.h"
+  #include "VegaCloudEngine.h"
 #endif

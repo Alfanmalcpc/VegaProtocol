@@ -1,33 +1,51 @@
-# VegaProtocol (v0.3.8)
+# VegaProtocol
 
-Arduino library for **Vega** — an unlimited Multi-ESP32 Data Center cluster protocol supporting **ESP32-S3**, **ESP32 Dual-Core**, and **ESP32-C3**.
+**VegaProtocol** (`v0.3.9`) is an all-in-one universal Arduino C++ library for the **Vega Distributed Data Center & Multi-Microcontroller Cluster Ecosystem** (`https://vega.bajza.my.id`).
 
-Users only need a single include: `#include <VegaProtocol.h>`. Internal modules (`VegaClusterRelay.h` and `VegaUsbDrive.h`) are included automatically.
+It supports **all Arduino-compatible microcontrollers (`architectures=*`)** — allowing Arduino AVR (Uno/Nano/Mega), UNO R4, ESP8266, RP2040, STM32, SAMD, nRF52, Teensy, and ESP32 boards to join the same Vega cluster over 2-wire CRC32 UART Backplane, while unlocking the complete ESP32 Vega Website Engine (`VegaCloudEngine.h`), ESP-NOW Distributed MicroSD Relay, Parallel Cloud Upload Dispatch, and ESP32-S3 USB Flash Drive MSC automatically via a single `#include <VegaProtocol.h>`.
 
-## Built-In Systems
+## Supported Microcontrollers (`architectures=*`)
 
-1. **Online-Aware Dynamic Master Election (`isHigherClusterPriority`)**
-   - Automatically elects the best online node (`MOD_WIFI_ONLINE`) with the highest hardware score (`ESP32-S3 > ESP32 > ESP32-C3`) as Master.
-2. **High-Speed UART Backplane Parallel Cloud Upload Dispatch (`VegaParallelUploader`)**
-   - Supports `CHAIN_BAUD_FAST` (`921600 bps`) and `CHAIN_BAUD_TURBO` (`2000000 bps`) over just 2 data wires (`TX`/`RX` + common `GND`).
-   - Master reads MicroSD chunks locally and pushes chunks in 480-byte CRC32 frames to online Worker ESPs (`CMD_UPLOAD_BEGIN`, `CMD_UPLOAD_DATA`, `CMD_UPLOAD_COMMIT`, `CMD_UPLOAD_ACK`), which upload chunks concurrently over their own Wi-Fi TLS connections while Master uploads its own chunks in parallel — with strict final-chunk barrier and automatic local retry so zero chunks are ever lost.
-3. **Built-In Distributed MicroSD Relay for Offline Workers (`VegaClusterRelay`)**
-   - Worker nodes with no internet expose their physical MicroSD cards to the online Master under `/node_<NODEID>/...` via ESP-NOW and/or UART Backplane (`listRemoteDir`, `readRemoteFileChunk`, `remoteMkdir`, `remoteWriteBegin/Chunk/End`, `remoteTrashMove`).
-4. **Automatic ESP-NOW Channel Sync (`VegaClusterRelay::tick`)**
-   - Offline Worker nodes automatically sweep Wi-Fi channels `1..13` to find the online Master's channel, pausing automatically when a phone connects to the local SoftAP.
-5. **Built-In USB Flash Drive Mode for ESP32-S3 (`VegaUsbDrive` via `USB.h` + `USBMSC`)**
-   - Exposes the ESP32-S3's SPI MicroSD card directly as a USB Mass Storage flash drive (`VEGA_SD_DRIVE`) over the left Native USB-C port when compiled with **Tools -> USB Mode -> USB-OTG (TinyUSB)**.
-6. **UART Backplane CRC32 Binary Framing (`Parser` & `sendFrame`)**
-   - `[0xAA][0x55][VER 1B][CMD 1B][DST 4B LE][SRC 4B LE][SEQ 2B LE][LEN 2B LE][PAYLOAD][CRC32 4B LE]`.
-7. **ESP-NOW Compact Cluster Mesh Packet (`EspNowPacket`)**
-   - <= 250-byte packed frame carrying node metadata, 16-slot MicroSD bitmask, total/free MB, CPU load, and 180-byte Swarm/Relay payload.
-8. **Swarm Brain Parallel Task Protocol (`SwarmTaskType`)**
-   - Standard task types for distributed hashing, SD indexing, parallel text search, stream verification, and 7-day `.trash` purge.
-9. **Chip Architecture Detection & Strapping Pin Guard (`detectLocalArch`, `isSafeGpioForLocalChip`)**
-   - Protects boot/strapping, flash, and USB pins across ESP32-S3, ESP32, and ESP32-C3.
-10. **Minimal Header Mode (`#define VEGA_PROTOCOL_MINIMAL 1`)**
-    - Optional lightweight mode that includes only framing & protocol definitions without `FS`/`WiFi`/`USB` dependencies.
+- **All Arduino Boards (Core CRC32 Framing + `VegaProto::UartWorker`):** Arduino Uno, Nano, Mega 2560, MegaAVR, Arduino UNO R4 (Minima & WiFi), ESP8266, RP2040 / Pico, STM32, SAMD, nRF52, Teensy, ESP32
+- **ESP32 All-in-One Website Modules (Auto-Included on ESP32):** `VegaCloudClient` & `VegaCloudUtil` (`VegaCloudEngine.h`), `VegaClusterRelay`, `VegaParallelUploader`, ESP-NOW Auto-Channel Sync, and `VegaUsbDrive` (`USB.h` + `USBMSC` on ESP32-S3)
+
+## Features
+
+- **Complete Vega Website Cloud Engine (`VegaCloudClient`):**
+  - **Zero Missing Files Multi-SD BFS Scanner:** Scans single or multiple local SD cards (Direct 1..5 CS and CD74HC4067 1..16 channels) plus offline Worker SDs (`/node_<NODEID>/...`) with PSRAM-aware queue (`512`–`1024` directories), UTF-8 safe JSON escaping, `mtime` & `sdSlot` reporting, automatic 3x batch retry, and `failedDirs` guard.
+  - **Fast Pre-Open Image Thumbnails (`extractFastImageThumbnail`):** Extracts embedded EXIF JPEG thumbnails in `< 30 ms` or uploads small images (`<= 64 KB`) directly to `/api/vega/node/file-thumb-from-esp` so images appear on `vega.bajza.my.id` before being opened, with seamless chunked fallback for larger non-EXIF images.
+  - **Full 10-Op Drive Executor:** Executes `rescan`, `listdir`, `readfile`, `readthumb`, `mkdir`, `write`, `rename`, `trash` (7-day `.trash`), and `delete` with TLS Keep-Alive and accelerated queue draining (`pendingDriveOpsCount`).
+- **Universal UART Backplane (`sendFrame`, `Parser`, `UartWorker`):** Binary CRC32 framing with RAM-adaptive buffer sizing (`512 B` on 32-bit MCUs, `128 B` on 8-bit AVR).
+- **Online-Aware Dynamic Master Election (`isHigherClusterPriority` & `detectLocalHwScore`):** Automatically prioritizes internet-connected nodes and highest hardware capability across heterogeneous MCUs.
+- **Universal Pin Safety Guard (`isSafeGpioForLocalChip`):** Protects strapping, flash, and system pins across ESP32-S3/C3/S2/C6/ESP32, ESP8266, AVR/MegaAVR, RP2040, STM32, UNO R4, SAMD, nRF52, and Teensy.
+- **ESP32 Distributed SD Relay & USB Flash Drive:** Built-in `/node_<NODEID>/...` MicroSD relay for offline workers, High-Speed UART Parallel Cloud Upload Dispatch (`921600/2000000 bps`), and ESP32-S3 USB-OTG Flash Drive mode.
+
+## Quick Start (Full ESP32 Vega Cloud Drive Node)
+
+See `examples/FullVegaCloudNode/FullVegaCloudNode.ino`.
+
+## Quick Start (Any Microcontroller as Vega Cluster Worker)
+
+```cpp
+#include <VegaProtocol.h>
+
+VegaProto::UartWorker worker;
+
+void setup() {
+  Serial.begin(VegaProto::CHAIN_BAUD);
+  worker.begin(Serial, 0x20260001UL);
+}
+
+void loop() {
+  worker.tick(millis());
+}
+```
+
+## Ecosystem Links
+
+- Vega Web Platform: https://vega.bajza.my.id
+- Companion IoT Canvas Library: https://github.com/Alfanmalcpc/SpandaProtocol
 
 ## License
 
-MIT License.
+MIT License. See [LICENSE](LICENSE) for details.
